@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.2.1 (2026-12-09)
+
+- Performances : changer d'onglet ne recrée plus les icônes, elles sont gardées en mémoire et simplement affichées ou cachées (environ 6 fois plus rapide).
+- Le fond des zones (dégradés, palmiers, trame zen, lignes cyber) est dessiné une seule fois puis réutilisé : survoler une icône ne recalcule plus le décor (environ 4 fois plus rapide).
+- Les icônes personnalisées et spéciales ne sont lues qu'une fois ; l'icône de la Corbeille est vérifiée au plus toutes les 5 secondes.
+
 ## v1.2.0 (2026-11-25)
 
 - Clic droit sur une icône : le vrai menu de l'Explorateur Windows (Ouvrir, Exécuter en tant qu'administrateur, Copier, Couper, Propriétés, Envoyer vers, entrées ajoutées par 7-Zip, l'antivirus...), avec les options de Tatami Desk en haut.

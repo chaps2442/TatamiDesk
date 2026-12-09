@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import ctypes
 import math
+import time
 import struct
 
 from PySide6.QtCore import (QFileSystemWatcher, Qt, QPoint, QPointF, QRect, QRectF, QTimer, QUrl, QMimeData,
@@ -35,7 +36,7 @@ IS_WIN = sys.platform == "win32"
 APP_NAME = "Tatami Desk"
 APP_ID = "TatamiDesk"          # dossier de donnees, registre, exe
 OLD_ID = "Mini" + "Fen" + "ces"      # nom de la version de developpement (migration)
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 _MUTEX = None
 MIME = "application/x-tatamidesk-item"
 
@@ -484,7 +485,18 @@ def _url_icon_location(path):
     return icon_file, idx
 
 
+_file_icon_cache = {}
+
+
 def icon_from_file(icon_file, idx=0):
+    """Version memorisee : une icone n'est lue qu'une fois."""
+    key = (os.path.normcase(icon_file or ""), idx)
+    if key not in _file_icon_cache:
+        _file_icon_cache[key] = _icon_from_file_raw(icon_file, idx)
+    return _file_icon_cache[key]
+
+
+def _icon_from_file_raw(icon_file, idx=0):
     """Icone depuis un .ico / .png (direct) ou depuis un .exe / .dll (ressource n° idx), en 48 px."""
     if not icon_file or not os.path.exists(icon_file):
         return None
@@ -599,7 +611,17 @@ def win_set_desktop_ns_icon(clsid, visible):
         pass
 
 
-def special_icon(key):
+_special_icon_cache = {}
+
+
+def special_icon(key, fresh=False):
+    """Version memorisee ; fresh=True relit l'icone (Corbeille vide / pleine)."""
+    if fresh or key not in _special_icon_cache:
+        _special_icon_cache[key] = _special_icon_raw(key)
+    return _special_icon_cache[key]
+
+
+def _special_icon_raw(key):
     if key in SPECIAL_CLSID:
         ic = win_shell_icon("::" + SPECIAL_CLSID[key])
         if ic is not None:
@@ -1249,11 +1271,13 @@ class Tile(QWidget):
             QMessageBox.warning(None, APP_NAME, "Impossible de lire une icône dans ce fichier.")
             return
         self.item["icon"] = {"file": f, "index": 0}
+        self.zone.forget_tile(self.item)
         self.zone.refresh()
         self.zone.app.save_soon()
 
     def reset_icon(self):
         self.item.pop("icon", None)
+        self.zone.forget_tile(self.item)
         self.zone.refresh()
         self.zone.app.save_soon()
 
@@ -1286,7 +1310,7 @@ class Tile(QWidget):
             # deplace ailleurs par l'Explorateur (ex: reglisse sur le bureau)
             app.ignore_names.add(os.path.basename(self.path.rstrip("\\/")).lower())
             app.remove_item(self.path, restore=False)
-        if self not in self.zone.grid.tiles:
+        if self not in self.zone._tiles.values():
             self.deleteLater()
 
     def contextMenuEvent(self, e):
@@ -1359,16 +1383,17 @@ class Grid(QWidget):
         self.indicator = None
 
     def set_tiles(self, tiles):
-        drag_tile = self.zone.app.drag_tile
+        keep = set(map(id, tiles))
         for t in self.tiles:
-            t.hide()
-            if t is not drag_tile:      # la tuile en cours de glisser est supprimee apres le drag
-                t.deleteLater()
+            if id(t) not in keep:
+                t.hide()                # gardee en memoire par la zone, simplement cachee
         self.tiles = tiles
         for t in tiles:
-            t.setParent(self)
-            t.show()
+            if t.parent() is not self:
+                t.setParent(self)
         self.relayout()
+        for t in tiles:
+            t.show()
 
     def step(self):
         tw, th, _ = self.zone.app.tile
@@ -1652,6 +1677,10 @@ class Zone(QWidget):
         self.rs_geom = None
         self.hover_tab = None
         self.merge_hint = False
+        self._tiles = {}
+        self._tile_gen = -1
+        self._bg_cache = {}
+        self._recycle_check = 0.0
         self.switch_timer = QTimer(self)
         self.switch_timer.setSingleShot(True)
         self.switch_timer.setInterval(450)
@@ -1758,10 +1787,41 @@ class Zone(QWidget):
             self.set_active(self.hover_tab)
 
     # -- contenu
-    def refresh(self):
+    def refresh(self, rebuild=False):
+        """Met a jour l'affichage. Les icones deja creees sont reutilisees (changer d'onglet ne recree
+        rien) ; elles ne sont reconstruites qu'apres un changement de theme ou de taille."""
         self.tabbar.update()
-        self.grid.set_tiles([Tile(self, it) for it in self.items()])
+        drag_tile = self.app.drag_tile
+        if rebuild or self._tile_gen != self.app.look_gen:
+            for t in self._tiles.values():
+                t.hide()
+                if t is not drag_tile:
+                    t.deleteLater()
+            self._tiles = {}
+            self._tile_gen = self.app.look_gen
+        present = {id(it): it for tab in self.data["tabs"] for it in tab["items"]}
+        for k, t in list(self._tiles.items()):
+            if present.get(k) is not t.item:          # element retire ou remplace
+                del self._tiles[k]
+                t.hide()
+                if t is not drag_tile:
+                    t.deleteLater()
+        tiles = []
+        for it in self.items():
+            t = self._tiles.get(id(it))
+            if t is None:
+                t = Tile(self, it)
+                self._tiles[id(it)] = t
+            tiles.append(t)
+        self.grid.set_tiles(tiles)
         self.update()
+
+    def forget_tile(self, item):
+        t = self._tiles.pop(id(item), None)
+        if t is not None:
+            t.hide()
+            if t is not self.app.drag_tile:
+                t.deleteLater()
 
     def ensure_visible(self):
         geo = self.frameGeometry()
@@ -1794,8 +1854,27 @@ class Zone(QWidget):
 
     # -- peinture
     def paintEvent(self, e):
+        """Le fond (degrade, decors, bordure) est dessine une fois puis reutilise comme une image :
+        survoler une icone ne recalcule plus les palmiers, la trame zen, etc."""
+        dpr = self.devicePixelRatioF()
+        key = (self.width(), self.height(), dpr, self.app.look_gen, self.app.accent_for(self).name(),
+               self.hovered, bool(self.data.get("collapsed")), self.merge_hint, self.app.blur_active())
+        pix = self._bg_cache.get(key)
+        if pix is None:
+            if len(self._bg_cache) > 6:
+                self._bg_cache.clear()
+            pix = QPixmap(max(1, round(self.width() * dpr)), max(1, round(self.height() * dpr)))
+            pix.setDevicePixelRatio(dpr)
+            pix.fill(Qt.transparent)
+            q = QPainter(pix)
+            q.setRenderHint(QPainter.Antialiasing)
+            self._paint_background(q)
+            q.end()
+            self._bg_cache[key] = pix
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
+        p.drawPixmap(0, 0, pix)
+
+    def _paint_background(self, p):
         T = self.app.theme
         rad = T["radius"]
         accent = self.app.accent_for(self)
@@ -2011,12 +2090,15 @@ class Zone(QWidget):
 
     def enterEvent(self, e):
         self.hovered = True
-        for t in self.grid.tiles:
-            if t.special == "recycle":
-                ic = win_shell_icon("::" + SPECIAL_CLSID["recycle"])   # icone vide / pleine a jour
-                if ic is not None:
-                    t.icon = ic
-                    t.update()
+        now = time.monotonic()
+        if now - self._recycle_check > 5:              # au plus une fois toutes les 5 s
+            self._recycle_check = now
+            for t in self.grid.tiles:
+                if t.special == "recycle":
+                    ic = special_icon("recycle", fresh=True)   # icone vide / pleine a jour
+                    if ic is not None:
+                        t.icon = ic
+                        t.update()
         self.update()
 
     def leaveEvent(self, e):
@@ -2895,6 +2977,7 @@ class TatamiApp:
         self.pending = None
         self.drag_tile = None
         self.merge_target = None
+        self.look_gen = 0
         close_old_version()
         migrate_old_install()
         cleanup_old_traces()
@@ -3365,6 +3448,7 @@ class TatamiApp:
         self.theme_dialog.activateWindow()
 
     def _apply_look(self):
+        self.look_gen += 1
         for f in self.zones.values():
             win_blur(f, self.blur_active())
             f.refresh()
@@ -3406,6 +3490,7 @@ class TatamiApp:
     def set_size(self, key):
         self.size_key = key
         self.tile = SIZES[key]
+        self.look_gen += 1
         for f in self.zones.values():
             f.refresh()
         self.save_soon()
